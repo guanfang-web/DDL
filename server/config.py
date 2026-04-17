@@ -16,7 +16,7 @@ class ServerConfig:
     db_path: Path = Path(_getenv("LICENSE_DB_PATH", "server/data/licenses.db"))
     private_key_path: Path = Path(_getenv("LICENSE_PRIVATE_KEY_PATH", "license_private.pem"))
     public_key_path: Path = Path(_getenv("LICENSE_PUBLIC_KEY_PATH", "license_public.pem"))
-    admin_token: str = _getenv("LICENSE_ADMIN_TOKEN", "change-me")
+    admin_token: str = _getenv("LICENSE_ADMIN_TOKEN", "")
     issuer: str = _getenv("LICENSE_ISSUER", "DDL Guardian Licensing")
 
 

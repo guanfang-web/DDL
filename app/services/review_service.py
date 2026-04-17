@@ -59,11 +59,11 @@ class ReviewService:
         )
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM review summarize failed: {self.llm.last_error or 'unknown error'}")
+            raise LLMRequiredError(f"生成复盘摘要失败：{self.llm.last_error or '未知错误'}")
 
         items = data.get("items")
         if not isinstance(items, list):
-            raise LLMRequiredError("LLM review summarize failed: items missing")
+            raise LLMRequiredError("生成复盘摘要失败：AI 返回结果缺少 items 字段")
 
         result: dict[int, str] = {}
         valid_ids = {entry.id for entry in entries}
@@ -78,7 +78,7 @@ class ReviewService:
                 continue
             result[entry_id] = summary[:80]
         if not result:
-            raise LLMRequiredError("LLM review summarize failed: empty summaries")
+            raise LLMRequiredError("生成复盘摘要失败：AI 未返回有效摘要")
         return result
 
     @staticmethod

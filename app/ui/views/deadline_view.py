@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QFrame,
 )
+from PySide6.QtCore import Qt
 
 
 def build_scroll_area() -> QScrollArea:
@@ -41,21 +42,26 @@ class DeadlineView(QWidget):
         add_row = QHBoxLayout()
         add_row.setSpacing(6)
         self.title_input = QLineEdit()
-        self.title_input.setPlaceholderText("title")
+        self.title_input.setPlaceholderText("事件名称，如：论文提交")
         add_row.addWidget(self.title_input, stretch=4)
 
         self.ddl_input = QLineEdit()
-        self.ddl_input.setPlaceholderText("yy-mm-dd-hh / dd-hh")
+        self.ddl_input.setPlaceholderText("截止时间：3-20-14（3月20日14时）")
         add_row.addWidget(self.ddl_input, stretch=3)
 
         self.add_btn = QPushButton("+")
         add_row.addWidget(self.add_btn)
 
-        self.cancel_edit_btn = QPushButton("Cancel")
+        self.cancel_edit_btn = QPushButton("取消")
         self.cancel_edit_btn.setObjectName("Subtle")
         self.cancel_edit_btn.setVisible(False)
         add_row.addWidget(self.cancel_edit_btn)
         root.addLayout(add_row)
+
+        self.ddl_preview_label = QLabel("")
+        self.ddl_preview_label.setObjectName("DDLPreview")
+        self.ddl_preview_label.setVisible(False)
+        root.addWidget(self.ddl_preview_label)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(6)
@@ -70,11 +76,11 @@ class DeadlineView(QWidget):
         toolbar.addWidget(self.deadline_k_spin)
         toolbar.addStretch(1)
 
-        self.sync_btn = QPushButton("Sync")
+        self.sync_btn = QPushButton("同步")
         self.sync_btn.setObjectName("Subtle")
         toolbar.addWidget(self.sync_btn)
 
-        self.plan_btn = QPushButton("Plan")
+        self.plan_btn = QPushButton("规划")
         self.plan_btn.setObjectName("AccentWarn")
         toolbar.addWidget(self.plan_btn)
         root.addLayout(toolbar)
@@ -93,7 +99,7 @@ class DeadlineView(QWidget):
         done_lay.setSpacing(6)
 
         done_head = QHBoxLayout()
-        self.done_toggle_btn = QPushButton("Done (0) >")
+        self.done_toggle_btn = QPushButton("已完成 (0) >")
         self.done_toggle_btn.setObjectName("Subtle")
         done_head.addWidget(self.done_toggle_btn)
         done_head.addStretch(1)

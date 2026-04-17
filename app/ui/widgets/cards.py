@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -10,9 +10,36 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from app.models import Event, ReviewEntry
+
+
+class GroupHeaderWidget(QWidget):
+    """Thin separator row shown above the first card in each group."""
+
+    def __init__(self, group_name: str, count: int, color: str) -> None:
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 2)
+        lay.setSpacing(8)
+
+        bar = QFrame()
+        bar.setFixedWidth(4)
+        bar.setMinimumHeight(14)
+        bar.setStyleSheet(f"background: {color}; border-radius: 2px; border: none;")
+        lay.addWidget(bar)
+
+        name_lbl = QLabel(group_name)
+        name_lbl.setObjectName("GroupHeaderLabel")
+        lay.addWidget(name_lbl)
+
+        cnt_lbl = QLabel(f"({count})")
+        cnt_lbl.setObjectName("MetaChip")
+        lay.addWidget(cnt_lbl)
+
+        lay.addStretch(1)
 
 
 class EventCard(QFrame):
@@ -40,6 +67,12 @@ class EventCard(QFrame):
         self.due_label = QLabel(event.due_at.strftime("%Y-%m-%d %H:%M"))
         self.due_label.setObjectName("MetaChip")
 
+        self._del_confirming = False
+        self._del_timer = QTimer(self)
+        self._del_timer.setSingleShot(True)
+        self._del_timer.setInterval(3000)
+        self._del_timer.timeout.connect(self._cancel_delete_confirm)
+
         self.setObjectName("EventCard")
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -51,24 +84,24 @@ class EventCard(QFrame):
         top.addWidget(self.countdown_label)
 
         if not done_view:
-            edit_btn = QPushButton("Edit")
+            edit_btn = QPushButton("编辑")
             edit_btn.setObjectName("CardEditBtn")
             edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self.event_data.id))
             top.addWidget(edit_btn)
 
-            done_btn = QPushButton("Done")
+            done_btn = QPushButton("完成")
             done_btn.setObjectName("CardDoneBtn")
             done_btn.clicked.connect(lambda: self.done_clicked.emit(self.event_data.id))
             top.addWidget(done_btn)
         else:
-            done_badge = QLabel("Completed")
+            done_badge = QLabel("已完成")
             done_badge.setObjectName("DoneBadge")
             top.addWidget(done_badge)
 
-        del_btn = QPushButton("Del")
-        del_btn.setObjectName("CardDeleteBtn")
-        del_btn.clicked.connect(lambda: self.delete_clicked.emit(self.event_data.id))
-        top.addWidget(del_btn)
+        self._del_btn = QPushButton("删除")
+        self._del_btn.setObjectName("CardDeleteBtn")
+        self._del_btn.clicked.connect(self._handle_delete_click)
+        top.addWidget(self._del_btn)
         root.addLayout(top)
 
         meta = QHBoxLayout()
@@ -82,7 +115,7 @@ class EventCard(QFrame):
         meta.addWidget(group_chip)
         meta.addWidget(self.due_label)
 
-        folder_btn = QPushButton("Dir")
+        folder_btn = QPushButton("目录")
         folder_btn.setObjectName("CardFolderBtn")
         folder_btn.setEnabled(bool(event.folder_path))
         folder_btn.clicked.connect(lambda: self.open_folder_clicked.emit(self.event_data.id))
@@ -117,6 +150,26 @@ class EventCard(QFrame):
     def refresh_time(self, text: str) -> None:
         self.countdown_label.setText(text)
 
+    def _handle_delete_click(self) -> None:
+        if not self._del_confirming:
+            self._del_confirming = True
+            self._del_btn.setText("确认?")
+            self._del_btn.setObjectName("CardDeleteConfirmBtn")
+            self._del_btn.style().unpolish(self._del_btn)
+            self._del_btn.style().polish(self._del_btn)
+            self._del_timer.start()
+        else:
+            self._del_timer.stop()
+            self._del_confirming = False
+            self.delete_clicked.emit(self.event_data.id)
+
+    def _cancel_delete_confirm(self) -> None:
+        self._del_confirming = False
+        self._del_btn.setText("删除")
+        self._del_btn.setObjectName("CardDeleteBtn")
+        self._del_btn.style().unpolish(self._del_btn)
+        self._del_btn.style().polish(self._del_btn)
+
 
 class ReviewCard(QFrame):
     view_clicked = Signal(int)
@@ -136,7 +189,7 @@ class ReviewCard(QFrame):
         top = QHBoxLayout()
         top.setSpacing(6)
 
-        flag = QPushButton("FLAG")
+        flag = QPushButton("重点")
         flag.setObjectName("ReviewFlagRed" if entry.status_color == "red" else "ReviewFlagBlue")
         flag.clicked.connect(lambda: self.color_clicked.emit(self.entry.id))
         top.addWidget(flag)
@@ -146,17 +199,17 @@ class ReviewCard(QFrame):
         top.addWidget(date_label)
         top.addStretch(1)
 
-        view_btn = QPushButton("View")
+        view_btn = QPushButton("查看")
         view_btn.setObjectName("CardFolderBtn")
         view_btn.clicked.connect(lambda: self.view_clicked.emit(self.entry.id))
         top.addWidget(view_btn)
 
-        edit_btn = QPushButton("Edit")
+        edit_btn = QPushButton("编辑")
         edit_btn.setObjectName("CardEditBtn")
         edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self.entry.id))
         top.addWidget(edit_btn)
 
-        delete_btn = QPushButton("Del")
+        delete_btn = QPushButton("删除")
         delete_btn.setObjectName("CardDeleteBtn")
         delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.entry.id))
         top.addWidget(delete_btn)

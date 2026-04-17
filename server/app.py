@@ -85,8 +85,17 @@ def _issue_token(license_row: LicenseRow, device_id: str) -> str:
 
 
 def _require_admin(admin_token: str | None) -> None:
+    if not CONFIG.admin_token or CONFIG.admin_token == "change-me":
+        raise HTTPException(status_code=503, detail="admin token not configured")
     if admin_token != CONFIG.admin_token:
         raise HTTPException(status_code=401, detail="invalid admin token")
+
+
+def _verify_client_token(token: str) -> dict[str, object]:
+    try:
+        return verify_token(token, _load_public_key_pem())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="invalid license token") from exc
 
 
 def _validate_license_status(license_row: LicenseRow, product_code: str) -> None:
@@ -264,7 +273,7 @@ def activate_license(body: ActivateRequest) -> dict[str, str]:
 
 @app.post("/api/license/refresh")
 def refresh_license(body: RefreshRequest) -> dict[str, str]:
-    payload = verify_token(body.license_token, _load_public_key_pem())
+    payload = _verify_client_token(body.license_token)
     license_id = int(payload.get("license_id") or 0)
     device_id = str(payload.get("device_id") or "")
     product_code = str(payload.get("product_code") or "")
@@ -282,7 +291,7 @@ def refresh_license(body: RefreshRequest) -> dict[str, str]:
 
 @app.post("/api/license/deactivate")
 def deactivate_license(body: DeactivateRequest) -> dict[str, bool]:
-    payload = verify_token(body.license_token, _load_public_key_pem())
+    payload = _verify_client_token(body.license_token)
     license_id = int(payload.get("license_id") or 0)
     device_id = str(payload.get("device_id") or "")
     product_code = str(payload.get("product_code") or "")

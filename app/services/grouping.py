@@ -69,9 +69,9 @@ class GroupingService:
         )
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(
-                f"LLM group classification failed: {self.llm.last_error or 'unknown error'}"
-            )
+            # LLM unavailable — fall back to local keyword extraction so the event
+            # can still be created.  AI can regroup it later via "Sync".
+            return self._local_fallback_infer_group(event_title, existing_groups)
 
         name = self._normalize_group_name(str(data.get("group_name", "")).strip())
         issue = self._group_name_issue(name, event_title, event_description, due_at)
@@ -87,7 +87,8 @@ class GroupingService:
             name = self._normalize_group_name(repaired)
             issue2 = self._group_name_issue(name, event_title, event_description, due_at)
             if issue2:
-                raise LLMRequiredError(f"LLM group classification invalid after repair: {issue2}")
+                # Repair also failed — fall back locally rather than blocking the user
+                return self._local_fallback_infer_group(event_title, existing_groups)
         return name[:40]
 
     def reclassify_batch(self, events: list[Event], existing_groups: list[str]) -> dict[int, str]:
@@ -118,11 +119,11 @@ class GroupingService:
         user = f"events={payload}\nexisting_groups={existing_groups[:600]}"
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM batch reclassify failed: {self.llm.last_error or 'unknown error'}")
+            raise LLMRequiredError(f"批量重新分组失败：{self.llm.last_error or '未知错误'}")
 
         rows = data.get("assignments")
         if not isinstance(rows, list):
-            raise LLMRequiredError("LLM batch reclassify failed: assignments missing")
+            raise LLMRequiredError("批量重新分组失败：AI 返回结果缺少 assignments 字段")
 
         by_id = {e.id: e for e in events}
         result = self._parse_batch_assignments(rows, by_id)
@@ -138,7 +139,7 @@ class GroupingService:
             issues = self._collect_batch_issues(result, by_id)
             if issues:
                 joined = "; ".join(issues[:3])
-                raise LLMRequiredError(f"LLM batch reclassify invalid after repair: {joined}")
+                raise LLMRequiredError(f"批量重新分组失败：修复后结果仍无效（{joined}）")
         return result
 
     def simplify_event_name(self, event_title: str, event_description: str = "") -> str:
@@ -150,16 +151,16 @@ class GroupingService:
         user = f"title: {event_title}\ndescription: {event_description}"
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM slug generation failed: {self.llm.last_error or 'unknown error'}")
+            return self._local_fallback_slug(event_title)
 
         raw = str(data.get("slug", "")).strip().lower()
         if not raw:
-            raise LLMRequiredError("LLM slug generation failed: empty slug")
+            return self._local_fallback_slug(event_title)
 
         safe = re.sub(r"[^a-z0-9\-]+", "-", raw).strip("-")
         safe = re.sub(r"-{2,}", "-", safe)
         if not safe:
-            raise LLMRequiredError("LLM slug generation failed: invalid slug characters")
+            return self._local_fallback_slug(event_title)
         return safe[:48]
 
     def _parse_batch_assignments(self, rows: list[dict], by_id: dict[int, Event]) -> dict[int, str]:
@@ -219,10 +220,10 @@ class GroupingService:
         )
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM batch reclassify repair failed: {self.llm.last_error or 'unknown error'}")
+            raise LLMRequiredError(f"批量重新分组修复失败：{self.llm.last_error or '未知错误'}")
         rows = data.get("assignments")
         if not isinstance(rows, list):
-            raise LLMRequiredError("LLM batch reclassify repair failed: assignments missing")
+            raise LLMRequiredError("批量重新分组修复失败：AI 返回结果缺少 assignments 字段")
         return rows
 
     def _repair_group_name(
@@ -249,10 +250,10 @@ class GroupingService:
         )
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM group repair failed: {self.llm.last_error or 'unknown error'}")
+            raise LLMRequiredError(f"分组修复失败：{self.llm.last_error or '未知错误'}")
         name = str(data.get("group_name", "")).strip()
         if not name:
-            raise LLMRequiredError("LLM group repair failed: empty group_name")
+            raise LLMRequiredError("分组修复失败：AI 返回的 group_name 为空")
         return name
 
     def _group_name_issue(
@@ -263,13 +264,13 @@ class GroupingService:
         due_at: datetime | None,
     ) -> str | None:
         if not name:
-            return "empty group_name"
+            return "group_name 为空"
         if name.lower() in self._BANNED:
-            return f"generic label: {name}"
+            return f"group_name 过于泛化：{name}"
         if self._contains_stage_term(name):
-            return f"group_name contains stage terms: {name}"
+            return f"group_name 含有阶段词：{name}"
         if self._has_year_conflict(name, event_title, event_description, due_at):
-            return f"group_name has unsupported year: {name}"
+            return f"group_name 含有缺乏依据的年份：{name}"
         return None
 
     def _contains_stage_term(self, name: str) -> bool:
@@ -298,3 +299,57 @@ class GroupingService:
         text = re.sub(r"\s+", " ", text).strip()
         text = text.strip("-_")
         return text
+
+    def _local_fallback_infer_group(self, event_title: str, existing_groups: list[str]) -> str:
+        """Keyword-based local fallback when LLM is unavailable.
+
+        First tries to match an existing group by word overlap, then derives a
+        group name from the first few significant words in the event title.
+        Events classified here will be re-grouped correctly when the user runs
+        'Sync' once the AI service is reachable.
+        """
+        stage_set: set[str] = set()
+        for term in self._STAGE_TERMS:
+            stage_set.add(term.lower())
+            stage_set.add(term.lower().replace("-", "").replace(" ", ""))
+
+        title_lower = event_title.lower()
+        title_words = re.findall(r"\b\w+\b", title_lower)
+        meaningful_lower = [w for w in title_words if w not in stage_set and len(w) >= 2]
+
+        # Try to find an existing group by word overlap (≥1 shared meaningful word)
+        if existing_groups and meaningful_lower:
+            best_group: str | None = None
+            best_score = 0
+            meaningful_set = set(meaningful_lower)
+            for group in existing_groups:
+                group_words = set(re.findall(r"\b\w+\b", group.lower()))
+                overlap = len(meaningful_set & group_words)
+                if overlap > best_score:
+                    best_score = overlap
+                    best_group = group
+            if best_group and best_score >= 1:
+                return best_group
+
+        # Derive a name from the original title (preserving case), skipping stage words
+        orig_words = event_title.split()
+        orig_meaningful = [w for w in orig_words if w.lower() not in stage_set and len(w) >= 2]
+        if orig_meaningful:
+            return " ".join(orig_meaningful[:3])[:40]
+
+        return event_title.strip()[:40] or "未分组"
+
+    @staticmethod
+    def _local_fallback_slug(event_title: str) -> str:
+        """Generate a filesystem-safe ASCII slug without LLM."""
+        import unicodedata
+
+        # Normalize unicode (e.g. accented chars → ASCII approximations)
+        normalized = unicodedata.normalize("NFKD", event_title)
+        ascii_text = normalized.encode("ascii", errors="ignore").decode("ascii").lower()
+        # Keep only alphanumerics and spaces/hyphens, then split into words
+        clean = re.sub(r"[^\w\s-]", " ", ascii_text)
+        words = [w for w in clean.split() if w][:5]
+        slug = "-".join(words)
+        slug = re.sub(r"-{2,}", "-", slug).strip("-")
+        return slug[:48] if slug else "event"

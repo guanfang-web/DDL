@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from app.config import CONFIG
@@ -18,6 +19,10 @@ from app.ui.styles import APP_STYLE
 
 
 def main() -> int:
+    # P3-02: respect OS-level DPI scaling without rounding artefacts
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(APP_STYLE)

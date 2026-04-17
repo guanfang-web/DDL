@@ -21,6 +21,20 @@ except Exception:  # pragma: no cover - non-Windows fallback
 
 
 class LicenseService:
+    _SERVER_ERROR_MAP = {
+        "private key missing": "授权服务未配置私钥",
+        "public key missing": "授权服务未配置公钥",
+        "admin token not configured": "授权服务尚未完成初始化",
+        "invalid admin token": "授权服务管理员令牌无效",
+        "invalid license token": "授权令牌无效",
+        "product code mismatch": "产品编码不匹配",
+        "license expired": "授权已过期",
+        "license not found": "未找到该授权",
+        "device limit reached": "该授权已达到设备数量上限",
+        "token binding mismatch": "授权与当前设备不匹配",
+        "invalid refresh token": "刷新凭证无效",
+    }
+
     def __init__(
         self,
         *,
@@ -47,6 +61,48 @@ class LicenseService:
             return
         self.store.save_trial_started_at(datetime.now().isoformat(timespec="seconds"))
 
+    @staticmethod
+    def _describe_status(status: str) -> str:
+        return {
+            "active": "已激活",
+            "trial": "试用中",
+            "expired": "已过期",
+            "invalid": "无效",
+            "revoked": "已停用",
+        }.get(status, status)
+
+    @staticmethod
+    def _describe_edition(edition: str) -> str:
+        return {
+            "Trial": "试用版",
+            "Invalid": "无效授权",
+            "Pro": "专业版",
+            "Standard": "标准版",
+            "Enterprise": "企业版",
+        }.get(edition, edition)
+
+    @classmethod
+    def _translate_server_detail(cls, detail: str) -> str:
+        text = detail.strip()
+        if text.startswith("license "):
+            return f"授权状态异常：{cls._describe_status(text.split(' ', 1)[1])}"
+        return cls._SERVER_ERROR_MAP.get(text, text)
+
+    @classmethod
+    def _humanize_request_error(cls, action: str, exc: Exception) -> str:
+        if isinstance(exc, requests.Timeout):
+            return f"{action}失败：请求超时，请稍后重试"
+        if isinstance(exc, requests.ConnectionError):
+            return f"{action}失败：无法连接授权服务器"
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            try:
+                detail = str(exc.response.json().get("detail") or "").strip()
+            except Exception:
+                detail = ""
+            if detail:
+                return f"{action}失败：{cls._translate_server_detail(detail)}"
+        return f"{action}失败：{exc}"
+
     def get_runtime_state(self) -> LicenseRuntimeState:
         token = self.store.load_token()
         if token and self.public_key_pem:
@@ -57,7 +113,7 @@ class LicenseService:
                 return LicenseRuntimeState(
                     status="invalid",
                     edition="Invalid",
-                    message=self.last_error or "License token invalid",
+                    message=self.last_error or "授权令牌无效",
                     expires_at=None,
                     days_left=None,
                     is_activated=False,
@@ -70,9 +126,9 @@ class LicenseService:
     def activate(self, license_code: str) -> LicenseActivationResult:
         code = license_code.strip()
         if not code:
-            return LicenseActivationResult(False, "License code required", self.get_runtime_state())
+            return LicenseActivationResult(False, "请输入授权码", self.get_runtime_state())
         if not self.server_url:
-            return LicenseActivationResult(False, "LICENSE_SERVER_URL missing", self.get_runtime_state())
+            return LicenseActivationResult(False, "未配置 LICENSE_SERVER_URL", self.get_runtime_state())
 
         body = {
             "license_code": code,
@@ -86,30 +142,30 @@ class LicenseService:
             data = resp.json()
         except Exception as exc:
             self.last_error = str(exc)
-            return LicenseActivationResult(False, f"Activation failed: {exc}", self.get_runtime_state())
+            return LicenseActivationResult(False, self._humanize_request_error("激活", exc), self.get_runtime_state())
 
         token = str(data.get("license_token") or "")
         refresh_token = str(data.get("refresh_token") or "")
         if not token:
-            return LicenseActivationResult(False, "Activation failed: token missing", self.get_runtime_state())
+            return LicenseActivationResult(False, "激活失败：服务端未返回授权令牌", self.get_runtime_state())
         payload = self._verify_payload(token)
         if payload is None:
-            return LicenseActivationResult(False, self.last_error or "Activation token invalid", self.get_runtime_state())
+            return LicenseActivationResult(False, self.last_error or "激活失败：授权令牌无效", self.get_runtime_state())
 
         self.store.save_token(token)
         self.store.save_refresh_token(refresh_token)
         self.store.save_license_code(code)
         self.store.save_last_verified_at(datetime.now().isoformat(timespec="seconds"))
         runtime = self._runtime_from_payload(payload)
-        return LicenseActivationResult(True, "License activated", runtime)
+        return LicenseActivationResult(True, "授权已激活", runtime)
 
     def refresh(self) -> LicenseActivationResult:
         token = self.store.load_token()
         refresh_token = self.store.load_refresh_token()
         if not token:
-            return LicenseActivationResult(False, "No license token stored", self.get_runtime_state())
+            return LicenseActivationResult(False, "当前未保存授权信息", self.get_runtime_state())
         if not self.server_url:
-            return LicenseActivationResult(False, "LICENSE_SERVER_URL missing", self.get_runtime_state())
+            return LicenseActivationResult(False, "未配置 LICENSE_SERVER_URL", self.get_runtime_state())
 
         body = {
             "license_token": token,
@@ -124,21 +180,21 @@ class LicenseService:
             data = resp.json()
         except Exception as exc:
             self.last_error = str(exc)
-            return LicenseActivationResult(False, f"Refresh failed: {exc}", self.get_runtime_state())
+            return LicenseActivationResult(False, self._humanize_request_error("刷新", exc), self.get_runtime_state())
 
         next_token = str(data.get("license_token") or "")
         next_refresh = str(data.get("refresh_token") or refresh_token)
         if not next_token:
-            return LicenseActivationResult(False, "Refresh failed: token missing", self.get_runtime_state())
+            return LicenseActivationResult(False, "刷新失败：服务端未返回授权令牌", self.get_runtime_state())
         payload = self._verify_payload(next_token)
         if payload is None:
-            return LicenseActivationResult(False, self.last_error or "Refresh token invalid", self.get_runtime_state())
+            return LicenseActivationResult(False, self.last_error or "刷新失败：授权令牌无效", self.get_runtime_state())
 
         self.store.save_token(next_token)
         self.store.save_refresh_token(next_refresh)
         self.store.save_last_verified_at(datetime.now().isoformat(timespec="seconds"))
         runtime = self._runtime_from_payload(payload)
-        return LicenseActivationResult(True, "License refreshed", runtime)
+        return LicenseActivationResult(True, "授权已刷新", runtime)
 
     def should_prompt_activation(self) -> bool:
         runtime = self.get_runtime_state()
@@ -154,9 +210,9 @@ class LicenseService:
     def status_text(self) -> str:
         runtime = self.get_runtime_state()
         if runtime.status == "active":
-            return f"{runtime.edition} active"
+            return f"{self._describe_edition(runtime.edition)}已激活"
         if runtime.status == "trial":
-            return f"Trial {runtime.days_left}d left"
+            return f"试用剩余 {runtime.days_left} 天"
         return runtime.message
 
     def saved_license_code(self) -> str:
@@ -173,13 +229,13 @@ class LicenseService:
         days_left = None
         if expires_at is not None:
             days_left = max(0, (expires_at - now).days)
-        message = f"{edition} active"
+        message = f"{self._describe_edition(edition)}已激活"
         writable = status == "active"
         if status == "expired":
-            message = "License expired"
+            message = "授权已过期"
             writable = False
         elif status != "active":
-            message = f"License {status}"
+            message = f"授权状态异常：{self._describe_status(status)}"
             writable = False
         return LicenseRuntimeState(
             status=status,
@@ -204,7 +260,7 @@ class LicenseService:
         return LicenseRuntimeState(
             status=status,
             edition="Trial",
-            message=f"Trial {days_left}d left" if active_trial else "Trial expired",
+            message=f"试用剩余 {days_left} 天" if active_trial else "试用已过期",
             expires_at=expires_at,
             days_left=days_left,
             is_activated=False,
@@ -214,7 +270,7 @@ class LicenseService:
 
     def _verify_payload(self, token: str) -> dict[str, Any] | None:
         if not self.public_key_pem:
-            self.last_error = "LICENSE_PUBLIC_KEY_PEM or LICENSE_PUBLIC_KEY_PATH missing"
+            self.last_error = "缺少 LICENSE_PUBLIC_KEY_PEM 或 LICENSE_PUBLIC_KEY_PATH"
             return None
         try:
             payload = verify_token(token, self.public_key_pem)
@@ -222,10 +278,10 @@ class LicenseService:
             self.last_error = str(exc)
             return None
         if str(payload.get("product_code") or "") != self.product_code:
-            self.last_error = "token product code mismatch"
+            self.last_error = "授权令牌与产品不匹配"
             return None
         if str(payload.get("device_id") or "") != self.device_id:
-            self.last_error = "token device mismatch"
+            self.last_error = "授权令牌与当前设备不匹配"
             return None
         self.last_error = ""
         return payload

@@ -16,7 +16,7 @@ class StrategyService:
 
     def recommend(self, events: list[Event]) -> str:
         if not events:
-            return "No open deadlines."
+            return "当前没有待处理的截止日期，保持当前节奏即可。"
 
         prompt = (
             "You are a deadline execution strategist. "
@@ -35,9 +35,9 @@ class StrategyService:
         user = f"now={datetime.now().isoformat(timespec='minutes')}\nevents={serialized}"
         data = self.llm.chat_json(prompt, user)
         if not data:
-            raise LLMRequiredError(f"LLM strategy generation failed: {self.llm.last_error or 'unknown error'}")
+            raise LLMRequiredError(f"生成规划建议失败：{self.llm.last_error or '未知错误'}")
 
         text = str(data.get("advice", "")).strip()
         if not text:
-            raise LLMRequiredError("LLM strategy generation failed: empty advice")
+            raise LLMRequiredError("生成规划建议失败：AI 未返回有效内容")
         return text

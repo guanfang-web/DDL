@@ -94,7 +94,7 @@ Server quick start:
 ```powershell
 py -m pip install -r .\server\requirements.txt
 py .\scripts\generate_license_keys.py
-$env:LICENSE_ADMIN_TOKEN="change-me"
+$env:LICENSE_ADMIN_TOKEN="replace-with-a-long-random-secret"
 uvicorn server.app:app --host 0.0.0.0 --port 8787
 ```
 
@@ -108,7 +108,7 @@ Admin console:
 Create a license:
 
 ```powershell
-$headers = @{ "x-admin-token" = "change-me" }
+$headers = @{ "x-admin-token" = "replace-with-a-long-random-secret" }
 $body = @{
   product_code = "DDL-GUARDIAN-PRO"
   edition = "Pro"
@@ -198,8 +198,10 @@ Build output:
 
 Distribution note:
 
-- `license_public.pem` is copied next to the built app automatically if it exists in the project root
+- `.env` is no longer copied into `dist` by default
+- `.env.example` and `license_public.pem` are copied next to the built app automatically if they exist in the project root
 - keep `license_private.pem` only on your server
+- only use `-IncludeEnvFile` for trusted local debug builds, never for customer-facing release artifacts
 
 ## Hotkeys (default)
 

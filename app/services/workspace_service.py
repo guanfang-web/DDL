@@ -24,7 +24,7 @@ class WorkspaceService:
             fallback = Path("data/artifacts")
             fallback.mkdir(parents=True, exist_ok=True)
             self.root_dir = fallback
-            self.warning = f"artifact root fallback to {fallback} ({exc})"
+            self.warning = f"工作区目录不可用，已自动切换到备用目录：{fallback}。原因：{exc}"
 
     def create_event_folder(
         self,
@@ -95,19 +95,19 @@ class WorkspaceService:
 
         renamed = target.parent / f"[DONE]_{target.name}"
         if renamed.exists():
-            self.last_notice = f"done folder kept original because target exists: {renamed.name}"
+            self.last_notice = f"完成目录已保留原名：目标目录 {renamed.name} 已存在。"
             return target
         try:
             target.rename(renamed)
             return renamed
         except OSError as exc:
-            self.last_notice = f"done folder rename skipped: {exc}"
+            self.last_notice = f"完成目录重命名已跳过：{exc}"
             return target
 
     def open_folder(self, folder_path: str | Path) -> None:
         target = Path(folder_path)
         if not target.exists() or not target.is_dir():
-            raise FileNotFoundError(f"folder not found: {target}")
+            raise FileNotFoundError(f"未找到事件目录：{target}")
         if sys.platform.startswith("win"):
             os.startfile(str(target))  # type: ignore[attr-defined]
             return
@@ -121,14 +121,14 @@ class WorkspaceService:
         if not target.exists():
             return False
         if not target.is_dir():
-            raise RuntimeError(f"target is not a folder: {target}")
+            raise RuntimeError(f"目标不是有效目录：{target}")
 
         resolved_target = target.resolve()
         resolved_root = self.root_dir.resolve()
         try:
             resolved_target.relative_to(resolved_root)
         except ValueError as exc:
-            raise RuntimeError(f"refuse to delete folder outside artifact root: {resolved_target}") from exc
+            raise RuntimeError(f"拒绝删除工作区之外的目录：{resolved_target}") from exc
 
         shutil.rmtree(resolved_target)
         self._cleanup_empty_parents(resolved_target.parent)
@@ -138,7 +138,7 @@ class WorkspaceService:
         root_dir = Path(root_dir)
         root_dir.mkdir(parents=True, exist_ok=True)
         self.root_dir = root_dir
-        self.last_notice = f"workspace root updated: {self.root_dir}"
+        self.last_notice = f"工作区根目录已更新为：{self.root_dir}"
 
     def scan_event_folders(self) -> list["WorkspaceEventFolder"]:
         if not self.root_dir.exists():
@@ -150,7 +150,7 @@ class WorkspaceService:
             if not child.is_dir():
                 continue
             if self._looks_like_event_dir(child):
-                parsed = self._parse_event_dir(child, default_group="General")
+                parsed = self._parse_event_dir(child, default_group="未分组")
                 if parsed is not None:
                     found.append(parsed)
                     seen.add(child.resolve())
@@ -220,7 +220,7 @@ class WorkspaceService:
             resolved = self._try_move(current, target_base)
             if resolved is not None:
                 return resolved
-            self.last_notice = "folder move skipped; keeping original directory to avoid data loss"
+            self.last_notice = "目录移动已跳过，原目录已保留以避免数据丢失。"
             return current
 
         reusable = self._find_reusable_dir(target_base, event_id)
@@ -292,7 +292,7 @@ class WorkspaceService:
         text = re.sub(r"^\d{8}-\d{4}_", "", text)
         text = text.replace("_", " ").replace("-", " ").strip()
         if not text:
-            return "General"
+            return "未分组"
         words = []
         for token in text.split():
             if token.isascii() and token.isalpha() and len(token) <= 5:
@@ -360,7 +360,7 @@ class WorkspaceService:
                     shutil.move(str(item), str(target_item))
             src.rmdir()
             self._cleanup_empty_parents(src.parent)
-            self.last_notice = f"folder merged into existing target: {dst.name}"
+            self.last_notice = f"目录已并入已有目标：{dst.name}"
             return dst
         except OSError:
             return None

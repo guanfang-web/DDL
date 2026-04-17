@@ -13,10 +13,29 @@ from PySide6.QtWidgets import (
 from app.models import LicenseRuntimeState
 
 
+def _display_status(status: str) -> str:
+    return {
+        "active": "已激活",
+        "trial": "试用中",
+        "expired": "已过期",
+        "invalid": "无效",
+    }.get(status, status)
+
+
+def _display_edition(edition: str) -> str:
+    return {
+        "Trial": "试用版",
+        "Invalid": "无效授权",
+        "Pro": "专业版",
+        "Standard": "标准版",
+        "Enterprise": "企业版",
+    }.get(edition, edition)
+
+
 class LicenseDialog(QDialog):
     def __init__(self, runtime: LicenseRuntimeState, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("DDL Guardian License")
+        self.setWindowTitle("授权管理")
         self.setModal(True)
         self.resize(460, 320)
 
@@ -24,7 +43,7 @@ class LicenseDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
-        title = QLabel("License Activation")
+        title = QLabel("授权激活")
         title.setObjectName("SectionTitle")
         root.addWidget(title)
 
@@ -33,24 +52,27 @@ class LicenseDialog(QDialog):
         root.addWidget(self.status_label)
 
         self.license_code_input = QLineEdit()
-        self.license_code_input.setPlaceholderText("Enter license code")
+        self.license_code_input.setPlaceholderText("请输入授权码")
         root.addWidget(self.license_code_input)
 
         actions = QHBoxLayout()
-        self.activate_btn = QPushButton("Activate")
+        self.paste_btn = QPushButton("粘贴")
+        self.paste_btn.setObjectName("Subtle")
+        actions.addWidget(self.paste_btn)
+        self.activate_btn = QPushButton("激活")
         actions.addWidget(self.activate_btn)
-        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setObjectName("Subtle")
         actions.addWidget(self.refresh_btn)
         actions.addStretch(1)
-        self.close_btn = QPushButton("Close")
+        self.close_btn = QPushButton("关闭")
         self.close_btn.setObjectName("Subtle")
         actions.addWidget(self.close_btn)
         root.addLayout(actions)
 
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setPlaceholderText("Activation and refresh messages will appear here.")
+        self.log_box.setPlaceholderText("激活和刷新消息将在此显示。")
         root.addWidget(self.log_box, stretch=1)
 
         self.close_btn.clicked.connect(self.reject)
@@ -59,7 +81,10 @@ class LicenseDialog(QDialog):
     def set_runtime(self, runtime: LicenseRuntimeState) -> None:
         expires = runtime.expires_at.isoformat(sep=" ", timespec="minutes") if runtime.expires_at else "--"
         self.status_label.setText(
-            f"Status: {runtime.status}\nEdition: {runtime.edition}\nExpires: {expires}\n{runtime.message}"
+            f"状态：{_display_status(runtime.status)}\n"
+            f"版本：{_display_edition(runtime.edition)}\n"
+            f"到期：{expires}\n"
+            f"{runtime.message}"
         )
 
     def append_log(self, text: str) -> None:

@@ -9,14 +9,16 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 
 from app.models import Event, ReviewEntry
+from app.ui.styles import get_float_style
 from app.ui.views import DeadlineView, ReviewView, SettingsView
-from app.ui.widgets import EventCard, ReviewCard
+from app.ui.widgets import EventCard, GroupHeaderWidget, ReviewCard
 
 
 class FloatingWidget(QWidget):
     activity = Signal()
     ball_activated = Signal()
     position_changed = Signal(int, int)
+    fill_sample_requested = Signal()
     add_requested = Signal(str, str)
     update_event_requested = Signal(int, str, str)
     mark_done_requested = Signal(int)
@@ -34,12 +36,14 @@ class FloatingWidget(QWidget):
     toggle_review_flag_requested = Signal(int)
     review_llm_summary_requested = Signal()
     settings_requested = Signal()
+    undo_mark_done_requested = Signal(int)
+    new_review_requested = Signal()
 
     _MODE_CYCLE: list[tuple[str, str]] = [
-        ("auto", "AUTO"),
-        ("minute", "MIN"),
-        ("hour", "HOUR"),
-        ("day", "DAY"),
+        ("auto", "自动"),
+        ("minute", "分钟"),
+        ("hour", "小时"),
+        ("day", "天"),
     ]
 
     _GROUP_COLORS = [
@@ -78,6 +82,11 @@ class FloatingWidget(QWidget):
         self._review_color = "blue"
         self._is_adjusting_size = False
         self._done_collapsed = True
+        self._onboarding_active = False
+
+        self._loading_steps: list[str] = []
+        self._loading_step_idx = 0
+        self._undo_event_id: int | None = None
 
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
@@ -86,8 +95,12 @@ class FloatingWidget(QWidget):
         self._loading_timer = QTimer(self)
         self._loading_timer.setInterval(180)
         self._loading_timer.timeout.connect(self._tick_loading)
-        self._loading_base = "Loading"
+        self._loading_base = "加载中"
         self._loading_step = 0
+
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setSingleShot(True)
+        self._undo_timer.timeout.connect(self._expire_undo)
 
         self._ball_hold_timer = QTimer(self)
         self._ball_hold_timer.setSingleShot(True)
@@ -105,268 +118,8 @@ class FloatingWidget(QWidget):
         self.setMinimumWidth(500)
         self.resize(560, 560)
 
-        self.setStyleSheet(
-            """
-            QWidget#FloatingRoot {
-                background: transparent;
-            }
-            QWidget {
-                color: #dbeafe;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI';
-                font-size: 12px;
-            }
-            QFrame#BallCard {
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:1,
-                    stop:0 #08121f,
-                    stop:1 #112f4d
-                );
-                border: 1px solid rgba(147, 197, 253, 0.10);
-                border-radius: 44px;
-            }
-            QLabel#BallCountdown {
-                color: #f8fafc;
-                font-size: 18px;
-                font-weight: 800;
-            }
-            QLabel#BallCaption {
-                color: #93c5fd;
-                font-size: 10px;
-                letter-spacing: 1px;
-            }
-            QFrame#FloatCard {
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:1,
-                    stop:0 #09131f,
-                    stop:0.6 #11233d,
-                    stop:1 #14324b
-                );
-                border: 1px solid rgba(147, 197, 253, 0.04);
-                border-radius: 18px;
-            }
-            QWidget#DeadlinePage, QWidget#ReviewPage {
-                background: transparent;
-            }
-            QLabel#Nearest {
-                color: #f8fafc;
-                font-size: 14px;
-                font-weight: 700;
-            }
-            QLabel#DueChip {
-                color: #e0f2fe;
-                background: #0d1d31;
-                border: 1px solid rgba(147, 197, 253, 0.10);
-                border-radius: 10px;
-                padding: 4px 10px;
-            }
-            QLabel#Loading {
-                color: #99f6e4;
-                background: rgba(13, 148, 136, 0.18);
-                border: 1px solid rgba(45, 212, 191, 0.22);
-                border-radius: 10px;
-                padding: 4px 10px;
-            }
-            QLineEdit, QDateEdit, QPlainTextEdit, QSpinBox {
-                background: #091224;
-                color: #eff6ff;
-                border: 1px solid rgba(148, 163, 184, 0.14);
-                border-radius: 10px;
-                padding: 6px 9px;
-                selection-background-color: #2563eb;
-            }
-            QPlainTextEdit {
-                padding: 8px 10px;
-                line-height: 1.45em;
-            }
-            QPlainTextEdit#ReviewDoneEdit {
-                border: 1px solid rgba(56, 189, 248, 0.26);
-                background: rgba(8, 18, 36, 0.96);
-            }
-            QPlainTextEdit#ReviewDoneEdit:focus {
-                border: 1px solid rgba(56, 189, 248, 0.58);
-                background: rgba(10, 22, 40, 0.98);
-            }
-            QPlainTextEdit#ReviewPlanEdit {
-                border: 1px solid rgba(245, 158, 11, 0.24);
-                background: rgba(14, 18, 30, 0.96);
-            }
-            QPlainTextEdit#ReviewPlanEdit:focus {
-                border: 1px solid rgba(245, 158, 11, 0.56);
-                background: rgba(18, 22, 34, 0.98);
-            }
-            QPlainTextEdit#ReviewIdeasEdit {
-                border: 1px solid rgba(167, 139, 250, 0.24);
-                background: rgba(12, 16, 34, 0.96);
-            }
-            QPlainTextEdit#ReviewIdeasEdit:focus {
-                border: 1px solid rgba(167, 139, 250, 0.56);
-                background: rgba(15, 19, 38, 0.98);
-            }
-            QSpinBox::up-button, QSpinBox::down-button {
-                width: 14px;
-                border: none;
-                background: transparent;
-            }
-            QPushButton {
-                background: #37a9e2;
-                color: #08253a;
-                border: none;
-                border-radius: 10px;
-                padding: 6px 10px;
-                font-weight: 700;
-            }
-            QPushButton:hover {
-                background: #59c3f3;
-            }
-            QPushButton#Subtle {
-                background: #0b1830;
-                color: #e2e8f0;
-                border: 1px solid rgba(148, 163, 184, 0.08);
-            }
-            QPushButton#Subtle:hover {
-                background: #12203b;
-            }
-            QPushButton#AccentWarn {
-                background: #72401f;
-                color: #fef3c7;
-                border: 1px solid rgba(245, 158, 11, 0.10);
-            }
-            QPushButton#AccentWarn:hover {
-                background: #8a4b24;
-            }
-            QPushButton#ModeSwitchDeadline {
-                background: #1f55cc;
-                color: #eff6ff;
-                border: 1px solid rgba(125, 181, 255, 0.20);
-            }
-            QPushButton#ModeSwitchDeadline:hover {
-                background: #2a67e0;
-            }
-            QPushButton#ModeSwitchReview {
-                background: #0f766e;
-                color: #ecfeff;
-                border: 1px solid rgba(94, 234, 212, 0.18);
-            }
-            QPushButton#ModeSwitchReview:hover {
-                background: #12958a;
-            }
-            QPushButton#SettingsBtnActive {
-                background: #6d3f18;
-                color: #fef3c7;
-                border: 1px solid rgba(245, 158, 11, 0.20);
-            }
-            QPushButton#SettingsBtnActive:hover {
-                background: #8a5220;
-            }
-            QLabel#SectionTitle {
-                color: #bfdbfe;
-                font-size: 12px;
-                font-weight: 700;
-            }
-            QLabel#ReviewDoneTitle {
-                color: #7dd3fc;
-                font-size: 12px;
-                font-weight: 800;
-            }
-            QLabel#ReviewPlanTitle {
-                color: #fbbf24;
-                font-size: 12px;
-                font-weight: 800;
-            }
-            QLabel#ReviewIdeasTitle {
-                color: #c4b5fd;
-                font-size: 12px;
-                font-weight: 800;
-            }
-            QLabel#Status {
-                border-radius: 10px;
-                padding: 5px 9px;
-            }
-            QScrollArea#CardArea {
-                border: none;
-                background: transparent;
-            }
-            QFrame#CardAreaInner {
-                background: transparent;
-            }
-            QFrame#EventCard, QFrame#ReviewCard {
-                background: #10213a;
-                border: 1px solid rgba(148, 163, 184, 0.08);
-                border-radius: 14px;
-            }
-            QFrame#ReviewEditor {
-                background: #0f1e34;
-                border: 1px solid rgba(148, 163, 184, 0.10);
-                border-radius: 14px;
-            }
-            QLabel#CardTitle {
-                color: #f8fafc;
-                font-size: 12px;
-                font-weight: 700;
-            }
-            QLabel#LeftChip {
-                color: #fef3c7;
-                background: rgba(120, 53, 15, 0.58);
-                border: 1px solid rgba(245, 158, 11, 0.16);
-                border-radius: 8px;
-                padding: 2px 8px;
-            }
-            QLabel#MetaChip, QLabel#ReviewDate {
-                color: #cbd5e1;
-                background: #17253b;
-                border: 1px solid rgba(148, 163, 184, 0.10);
-                border-radius: 8px;
-                padding: 2px 8px;
-            }
-            QLabel#DoneBadge {
-                color: #bbf7d0;
-                background: rgba(20, 83, 45, 0.62);
-                border: 1px solid rgba(34, 197, 94, 0.14);
-                border-radius: 8px;
-                padding: 2px 8px;
-            }
-            QLabel#InsightLabel {
-                color: #dbeafe;
-                background: #14243b;
-                border: 1px solid rgba(148, 163, 184, 0.10);
-                border-radius: 10px;
-                padding: 6px 9px;
-            }
-            QLabel#ReviewSummary {
-                color: #dbeafe;
-                line-height: 1.3em;
-            }
-            QPushButton#CardEditBtn {
-                background: #2949b7;
-                color: #dbeafe;
-            }
-            QPushButton#CardDoneBtn {
-                background: #1d6a44;
-                color: #dcfce7;
-            }
-            QPushButton#CardDeleteBtn {
-                background: #7f2933;
-                color: #ffe4e6;
-            }
-            QPushButton#CardFolderBtn {
-                background: #0c1830;
-                color: #bfdbfe;
-                border: 1px solid rgba(96, 165, 250, 0.08);
-            }
-            QPushButton#ReviewFlagBlue {
-                background: #2757cd;
-                color: #dbeafe;
-            }
-            QPushButton#ReviewFlagRed {
-                background: #b62b2b;
-                color: #fee2e2;
-            }
-            QLabel#Stats {
-                color: #93c5fd;
-                font-size: 11px;
-            }
-            """
-        )
+        self._current_theme = "dark"
+        self.setStyleSheet(get_float_style("dark"))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
@@ -406,8 +159,16 @@ class FloatingWidget(QWidget):
             self.workspace_btn,
             self.settings_workspace_change_btn,
             self.settings_license_code_input,
+            self.settings_paste_license_btn,
             self.settings_license_activate_btn,
             self.settings_license_refresh_btn,
+            self.undo_btn,
+            self.settings_ai_test_btn,
+            self.settings_backup_now_btn,
+            self.settings_backup_open_dir_btn,
+            self.settings_copy_device_id_btn,
+            self.settings_purge_deleted_btn,
+            self.settings_theme_combo,
         ):
             self._register_activity_widget(widget)
         self._update_mode_controls()
@@ -421,6 +182,14 @@ class FloatingWidget(QWidget):
     @property
     def content_mode(self) -> str:
         return self._content_mode
+
+    def set_onboarding_active(self, active: bool) -> None:
+        if self._onboarding_active == active:
+            return
+        self._onboarding_active = active
+        self._render_deadline_cards()
+        self._render_review_cards()
+        self._update_height()
 
     def _build_ball_card(self) -> QFrame:
         card = QFrame()
@@ -437,7 +206,7 @@ class FloatingWidget(QWidget):
         self.ball_countdown.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.ball_countdown)
 
-        self.ball_caption = QLabel("NEXT DDL")
+        self.ball_caption = QLabel("下一截止")
         self.ball_caption.setObjectName("BallCaption")
         self.ball_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.ball_caption)
@@ -452,7 +221,7 @@ class FloatingWidget(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(6)
-        self.nearest_label = QLabel("No upcoming")
+        self.nearest_label = QLabel("暂无即将到期事项")
         self.nearest_label.setObjectName("Nearest")
         top.addWidget(self.nearest_label, stretch=1)
         self._register_drag_widget(self.nearest_label)
@@ -467,31 +236,47 @@ class FloatingWidget(QWidget):
         self.loading_label.setVisible(False)
         top.addWidget(self.loading_label)
 
-        self.mode_btn = QPushButton("AUTO")
+        self.mode_btn = QPushButton("自动")
         self.mode_btn.setObjectName("Subtle")
         self.mode_btn.clicked.connect(self._cycle_mode)
         top.addWidget(self.mode_btn)
 
-        self.switch_mode_btn = QPushButton("Review")
+        self.mode_label = QLabel("[自动]")
+        self.mode_label.setObjectName("ModeLabel")
+        top.addWidget(self.mode_label)
+
+        self.switch_mode_btn = QPushButton("复盘")
         self.switch_mode_btn.setObjectName("Subtle")
         self.switch_mode_btn.clicked.connect(self.toggle_mode_requested.emit)
         top.addWidget(self.switch_mode_btn)
 
-        self.settings_btn = QPushButton("Settings")
+        self.settings_btn = QPushButton("设置")
         self.settings_btn.setObjectName("Subtle")
         self.settings_btn.clicked.connect(self.settings_requested.emit)
         top.addWidget(self.settings_btn)
 
-        self.collapse_btn = QPushButton("Ball")
+        self.collapse_btn = QPushButton("小球")
         self.collapse_btn.setObjectName("Subtle")
         self.collapse_btn.clicked.connect(self.collapse_requested.emit)
         top.addWidget(self.collapse_btn)
         root.addLayout(top)
 
+        self._status_container = QWidget()
+        self._status_container.setVisible(False)
+        _status_row = QHBoxLayout(self._status_container)
+        _status_row.setContentsMargins(0, 0, 0, 0)
+        _status_row.setSpacing(6)
         self.status_label = QLabel("")
         self.status_label.setObjectName("Status")
-        self.status_label.setVisible(False)
-        root.addWidget(self.status_label)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        _status_row.addWidget(self.status_label, stretch=1)
+        self.undo_btn = QPushButton("撤销")
+        self.undo_btn.setObjectName("UndoBtn")
+        self.undo_btn.setVisible(False)
+        self.undo_btn.setFixedWidth(54)
+        self.undo_btn.clicked.connect(self._handle_undo_clicked)
+        _status_row.addWidget(self.undo_btn)
+        root.addWidget(self._status_container)
 
         self.content_stack = QStackedWidget()
         self.content_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -506,12 +291,12 @@ class FloatingWidget(QWidget):
         self.footer_widget = QWidget()
         footer = QHBoxLayout(self.footer_widget)
         footer.setContentsMargins(0, 0, 0, 0)
-        self.workspace_btn = QPushButton("Root")
+        self.workspace_btn = QPushButton("根目录")
         self.workspace_btn.setObjectName("Subtle")
         self.workspace_btn.clicked.connect(self.change_workspace_requested.emit)
         footer.addWidget(self.workspace_btn)
         footer.addStretch(1)
-        self.stats_label = QLabel("Events:0 | In:0 Out:0 | Cost:$0.000000")
+        self.stats_label = QLabel("事件:0 | 令牌:0 | ¥0.0000")
         self.stats_label.setObjectName("Stats")
         footer.addWidget(self.stats_label)
         root.addWidget(self.footer_widget)
@@ -523,6 +308,7 @@ class FloatingWidget(QWidget):
         self.ddl_input = page.ddl_input
         self.add_btn = page.add_btn
         self.cancel_edit_btn = page.cancel_edit_btn
+        self.ddl_preview_label = page.ddl_preview_label
         self.deadline_title_label = page.deadline_title_label
         self.deadline_k_spin = page.deadline_k_spin
         self.sync_btn = page.sync_btn
@@ -537,6 +323,7 @@ class FloatingWidget(QWidget):
 
         self.title_input.returnPressed.connect(self._focus_deadline_input)
         self.ddl_input.returnPressed.connect(self._emit_add_or_save)
+        self.ddl_input.textChanged.connect(self._update_ddl_preview)
         self.add_btn.clicked.connect(self._emit_add_or_save)
         self.cancel_edit_btn.clicked.connect(self.cancel_edit_mode)
         self.deadline_k_spin.valueChanged.connect(self.deadline_topk_changed.emit)
@@ -565,7 +352,7 @@ class FloatingWidget(QWidget):
         self.review_layout = page.review_layout
 
         self.review_k_spin.valueChanged.connect(self.review_topk_changed.emit)
-        self.review_new_btn.clicked.connect(self._prepare_new_review)
+        self.review_new_btn.clicked.connect(self.new_review_requested.emit)
         self.review_summary_btn.clicked.connect(self.review_llm_summary_requested.emit)
         self.review_flag_btn.clicked.connect(self._toggle_editor_flag)
         self.review_save_btn.clicked.connect(self._emit_save_review)
@@ -584,11 +371,17 @@ class FloatingWidget(QWidget):
         self.settings_license_device_label = page.license_device_label
         self.settings_license_features_label = page.license_features_label
         self.settings_license_code_input = page.license_code_input
+        self.settings_paste_license_btn = page.paste_license_btn
         self.settings_license_activate_btn = page.license_activate_btn
         self.settings_license_refresh_btn = page.license_refresh_btn
         self.settings_license_log_box = page.license_log_box
         self.settings_distribution_hint_label = page.distribution_hint_label
-
+        self.settings_ai_test_btn = page.ai_test_btn
+        self.settings_backup_now_btn = page.backup_now_btn
+        self.settings_backup_open_dir_btn = page.backup_open_dir_btn
+        self.settings_copy_device_id_btn = page.copy_device_id_btn
+        self.settings_purge_deleted_btn = page.purge_deleted_btn
+        self.settings_theme_combo = page.theme_combo
         self.settings_workspace_change_btn.clicked.connect(self.change_workspace_requested.emit)
         return page
 
@@ -611,6 +404,11 @@ class FloatingWidget(QWidget):
         super().resizeEvent(event)
         if not self._is_adjusting_size:
             self._apply_responsive_layout()
+
+    def apply_theme(self, theme: str) -> None:
+        """Switch between ``'dark'`` and ``'light'`` colour schemes at runtime."""
+        self._current_theme = theme
+        self.setStyleSheet(get_float_style(theme))
 
     def set_display_state(self, state: str) -> None:
         self._display_state = state
@@ -671,9 +469,9 @@ class FloatingWidget(QWidget):
         self._editing_event_id = event_id
         self.title_input.setText(title)
         self.ddl_input.setText(due_at.strftime("%y-%m-%d-%H"))
-        self.add_btn.setText("Save")
+        self.add_btn.setText("保存")
         self.cancel_edit_btn.setVisible(True)
-        self.set_status(f"Editing event #{event_id}", ttl_ms=1500)
+        self.set_status(f"正在编辑事件 #{event_id}", ttl_ms=1500)
 
     def cancel_edit_mode(self) -> None:
         self._editing_event_id = None
@@ -681,6 +479,14 @@ class FloatingWidget(QWidget):
         self.ddl_input.clear()
         self.add_btn.setText("+")
         self.cancel_edit_btn.setVisible(False)
+        self.ddl_preview_label.setVisible(False)
+
+    def populate_deadline_example(self, title: str, due_text: str) -> None:
+        self.cancel_edit_mode()
+        self.title_input.setText(title)
+        self.ddl_input.setText(due_text)
+        self.title_input.setFocus()
+        self.title_input.selectAll()
 
     def set_status(self, text: str, error: bool = False, ttl_ms: int = 2200) -> None:
         if not text:
@@ -695,14 +501,14 @@ class FloatingWidget(QWidget):
                 "color:#dcfce7;background:rgba(20,83,45,0.70);border:1px solid rgba(74,222,128,0.22);"
             )
         self.status_label.setText(text)
-        self.status_label.setVisible(True)
+        self._status_container.setVisible(True)
         self._status_timer.start(ttl_ms)
         self._update_height()
 
     def set_stats(self, event_count: int, prompt_tokens: int, completion_tokens: int, total_cost_usd: float) -> None:
-        self.stats_label.setText(
-            f"Events:{event_count} | In:{prompt_tokens} Out:{completion_tokens} | Cost:${total_cost_usd:.6f}"
-        )
+        total_tokens = prompt_tokens + completion_tokens
+        cny = total_cost_usd * 7.2
+        self.stats_label.setText(f"事件:{event_count} | 令牌:{total_tokens} | ¥{cny:.4f}")
 
     def set_workspace_label(self, path_text: str) -> None:
         path = Path(path_text)
@@ -712,9 +518,11 @@ class FloatingWidget(QWidget):
         self.workspace_btn.setToolTip(str(path))
         self.settings_page.set_workspace_path(str(path))
 
-    def start_loading(self, label: str = "Loading") -> None:
+    def start_loading(self, label: str = "加载中", steps: list[str] | None = None) -> None:
         self._loading_base = label
         self._loading_step = 0
+        self._loading_steps = steps or []
+        self._loading_step_idx = 0
         self.loading_label.setVisible(True)
         self._set_interaction_enabled(False)
         self._tick_loading()
@@ -726,10 +534,19 @@ class FloatingWidget(QWidget):
         self.loading_label.setVisible(False)
         self._set_interaction_enabled(True)
 
-    def set_deadline_insight(self, text: str) -> None:
-        compact = " ".join(text.split())
-        self.deadline_insight_label.setText(compact[:280] + ("..." if len(compact) > 280 else ""))
-        self.deadline_insight_label.setVisible(bool(compact))
+    def set_deadline_insight(self, text: str, generated_at: datetime | None = None) -> None:
+        stripped = text.strip()
+        if not stripped:
+            self.deadline_insight_label.setVisible(False)
+            self._update_height()
+            return
+        truncated = stripped[:600] + ("..." if len(stripped) > 600 else "")
+        html = self._markdown_to_html(truncated)
+        if generated_at is not None:
+            ts = generated_at.strftime("%H:%M")
+            html += f'<br/><span style="color:#475569;font-size:10px;">↻ {ts}</span>'
+        self.deadline_insight_label.setText(html)
+        self.deadline_insight_label.setVisible(True)
         self._update_height()
 
     def set_review_insight(self, text: str) -> None:
@@ -808,7 +625,7 @@ class FloatingWidget(QWidget):
         self._last_review_entries = list(entries)
         self._review_map = {entry.id: entry for entry in entries}
         self._review_total = total_count
-        self.review_title_label.setText(f"TOP-{self.review_top_k} Day ({total_count})")
+        self.review_title_label.setText(f"TOP-{self.review_top_k} 复盘 ({total_count})")
         self._render_review_cards()
         self._update_height()
         QTimer.singleShot(0, self._update_height)
@@ -835,15 +652,17 @@ class FloatingWidget(QWidget):
     def refresh_time_labels(self) -> None:
         now = datetime.now()
         if not self._last_open_events:
-            self.nearest_label.setText("No upcoming")
+            self.nearest_label.setText("暂无即将到期事项")
             self.due_chip.setText("--")
             self.ball_countdown.setText("--")
-            self.ball_caption.setText("NEXT DDL")
+            self.ball_caption.setText("下一截止")
             return
 
         nearest = self._last_open_events[0]
         nearest_countdown = self._countdown_text(nearest.due_at, now)
-        self.nearest_label.setText(self._clamp(nearest.title, self._nearest_title_max_len()))
+        clamped = self._clamp(nearest.title, self._nearest_title_max_len())
+        self.nearest_label.setText(clamped)
+        self.nearest_label.setToolTip(nearest.title if len(nearest.title) > len(clamped) else "")
         self.due_chip.setText(nearest_countdown)
         self.ball_countdown.setText(nearest_countdown)
         self.ball_caption.setText(self._clamp(nearest.title, 12).upper())
@@ -905,7 +724,26 @@ class FloatingWidget(QWidget):
         self._event_cards.clear()
         self._clear_layout(self.deadline_open_layout)
         now = datetime.now()
-        for event in self._last_open_events[: self.deadline_top_k]:
+        events = self._last_open_events[: self.deadline_top_k]
+        if not events:
+            self.deadline_open_layout.addWidget(self._build_deadline_empty_state())
+            return
+        # Pre-count events per group so headers can show accurate counts
+        group_counts: dict[int | None, int] = {}
+        for e in events:
+            group_counts[e.group_id] = group_counts.get(e.group_id, 0) + 1
+        show_headers = len(group_counts) > 1
+        current_group_id: int | None | object = object()  # sentinel
+
+        for event in events:
+            if show_headers and event.group_id != current_group_id:
+                current_group_id = event.group_id
+                header = GroupHeaderWidget(
+                    group_name=event.group_name,
+                    count=group_counts[event.group_id],
+                    color=self._group_color(event.group_name, event.group_id),
+                )
+                self.deadline_open_layout.addWidget(header)
             urgency_color, urgency_strength = self._urgency_style(event, now)
             card = EventCard(
                 event=event,
@@ -925,7 +763,10 @@ class FloatingWidget(QWidget):
 
     def _render_done_cards(self) -> None:
         self._clear_layout(self.done_layout)
-        self.done_toggle_btn.setText(f"Done ({len(self._last_done_events)}) {'v' if not self._done_collapsed else '>'}")
+        if self._last_done_events:
+            self.done_toggle_btn.setText(f"已完成 ({len(self._last_done_events)}) {'v' if not self._done_collapsed else '>'}")
+        else:
+            self.done_toggle_btn.setText("已完成 (暂无)")
         self.done_section.setVisible(bool(self._last_done_events))
         self.done_scroll.setVisible(not self._done_collapsed and bool(self._last_done_events))
         if self._done_collapsed:
@@ -935,7 +776,8 @@ class FloatingWidget(QWidget):
 
         now = datetime.now()
         for event in self._last_done_events:
-            text = f"Done {self._countdown_text(event.due_at, now)} ago" if event.due_at < now else "Done"
+            countdown = self._countdown_text(event.due_at, now).lstrip("-")
+            text = f"已过 {countdown}" if event.due_at < now else f"提前 {countdown}"
             card = EventCard(
                 event=event,
                 countdown_text=text,
@@ -951,7 +793,11 @@ class FloatingWidget(QWidget):
 
     def _render_review_cards(self) -> None:
         self._clear_layout(self.review_layout)
-        for entry in self._last_review_entries[: self.review_top_k]:
+        entries = self._last_review_entries[: self.review_top_k]
+        if not entries:
+            self.review_layout.addWidget(self._build_review_empty_state())
+            return
+        for entry in entries:
             card = ReviewCard(entry)
             self._register_dynamic_card(card)
             card.view_clicked.connect(self._handle_review_view)
@@ -979,7 +825,7 @@ class FloatingWidget(QWidget):
     def _handle_edit_clicked(self, event_id: int) -> None:
         event = self._open_event_map.get(event_id)
         if event is None:
-            self.set_status("Event not found", error=True)
+            self.set_status("未找到该事件", error=True)
             return
         self.start_edit_mode(event.id, event.title, event.due_at)
 
@@ -1059,29 +905,97 @@ class FloatingWidget(QWidget):
         self.review_ideas_text.setReadOnly(not editable)
         self.review_save_btn.setVisible(editable)
         self.review_flag_btn.setEnabled(editable)
-        self.review_close_btn.setText("Back" if self._review_read_only else "Close")
+        self.review_close_btn.setText("返回" if self._review_read_only else "关闭")
         self._apply_review_flag_style()
 
     def _apply_review_flag_style(self) -> None:
         is_red = self._review_color == "red"
-        self.review_flag_btn.setText("FLAG")
-        self.review_flag_btn.setToolTip("Important day" if is_red else "Normal day")
+        self.review_flag_btn.setText("重点")
+        self.review_flag_btn.setToolTip("重点关注日" if is_red else "普通记录")
         self.review_flag_btn.setObjectName("ReviewFlagRed" if is_red else "ReviewFlagBlue")
         self.review_flag_btn.style().unpolish(self.review_flag_btn)
         self.review_flag_btn.style().polish(self.review_flag_btn)
 
     def _hide_status(self) -> None:
         self.status_label.clear()
-        self.status_label.setVisible(False)
+        self._status_container.setVisible(False)
         self._update_height()
+
+    # ------------------------------------------------------------------
+    # P1-03  Date preview
+    # ------------------------------------------------------------------
+
+    def _update_ddl_preview(self, text: str) -> None:
+        from app.services.date_parser import parse_due_text
+
+        text = text.strip()
+        if not text:
+            self.ddl_preview_label.setVisible(False)
+            self._update_height()
+            return
+        try:
+            dt = parse_due_text(text)
+            now = datetime.now()
+            total_sec = (dt - now).total_seconds()
+            if total_sec < 0:
+                self.ddl_preview_label.setText(f"⚠  {dt.strftime('%Y年%m月%d日 %H:00')} 已过去")
+                self.ddl_preview_label.setObjectName("DDLPreviewWarn")
+            else:
+                days = int(total_sec // 86400)
+                hours = int((total_sec % 86400) // 3600)
+                remaining = f"距今 {days} 天 {hours} 小时" if days > 0 else f"距今 {hours} 小时"
+                self.ddl_preview_label.setText(
+                    f"→ {dt.strftime('%Y年%m月%d日 %H:00')}（{remaining}）"
+                )
+                self.ddl_preview_label.setObjectName("DDLPreview")
+        except ValueError as exc:
+            self.ddl_preview_label.setText(str(exc))
+            self.ddl_preview_label.setObjectName("DDLPreviewError")
+        self.ddl_preview_label.style().unpolish(self.ddl_preview_label)
+        self.ddl_preview_label.style().polish(self.ddl_preview_label)
+        self.ddl_preview_label.setVisible(True)
+        self._update_height()
+
+    # ------------------------------------------------------------------
+    # P1-06  Done feedback + undo
+    # ------------------------------------------------------------------
+
+    def show_done_feedback(self, event_id: int, title: str) -> None:
+        """Show status bar with undo button for 5 s after marking an event done."""
+        self._undo_event_id = event_id
+        self.undo_btn.setVisible(True)
+        self.set_status(f"✓ 「{title}」已完成！", error=False, ttl_ms=5_000)
+        self._undo_timer.start(5_000)
+
+    def _expire_undo(self) -> None:
+        self.undo_btn.setVisible(False)
+        self._undo_event_id = None
+
+    def _handle_undo_clicked(self) -> None:
+        eid = self._undo_event_id
+        self._undo_timer.stop()
+        self._expire_undo()
+        self._hide_status()
+        if eid is not None:
+            self.undo_mark_done_requested.emit(eid)
 
     def _tick_loading(self) -> None:
         self._loading_step = (self._loading_step + 1) % 4
-        self.loading_label.setText(f"{self._loading_base}{'.' * self._loading_step}")
+        if self._loading_steps:
+            # Advance to next step message every 12 ticks (~2.2 s at 180 ms/tick)
+            phase = self._loading_step_idx // 12
+            current = self._loading_steps[min(phase, len(self._loading_steps) - 1)]
+            self._loading_step_idx += 1
+            self.loading_label.setText(f"{current}{'.' * self._loading_step}")
+        else:
+            self.loading_label.setText(f"{self._loading_base}{'.' * self._loading_step}")
 
     def _cycle_mode(self) -> None:
         self._countdown_mode_idx = (self._countdown_mode_idx + 1) % len(self._MODE_CYCLE)
-        self.mode_btn.setText(self._MODE_CYCLE[self._countdown_mode_idx][1])
+        mode_key, mode_text = self._MODE_CYCLE[self._countdown_mode_idx]
+        self.mode_btn.setText(mode_text)
+        _MODE_LABELS = {"auto": "自动", "minute": "分钟", "hour": "小时", "day": "天"}
+        self.mode_label.setText(f"[{_MODE_LABELS.get(mode_key, mode_text)}]")
         self.refresh_time_labels()
 
     def _countdown_text(self, due_at: datetime, now: datetime) -> str:
@@ -1089,18 +1003,27 @@ class FloatingWidget(QWidget):
         abs_seconds = abs(seconds)
         mode = self._MODE_CYCLE[self._countdown_mode_idx][0]
         if mode == "auto":
-            mode = "minute" if abs_seconds < 3600 else "hour" if abs_seconds < 86400 else "day"
-        if mode == "minute":
-            text = f"{max(1, ceil(abs_seconds / 60))}m"
+            if abs_seconds < 86400:       # < 1 day → mm:ss
+                mode = "second"
+            elif abs_seconds < 604800:    # 1–7 days → hours
+                mode = "hour"
+            else:                         # > 7 days → days
+                mode = "day"
+        if mode == "second":
+            m = int(abs_seconds // 60)
+            s = int(abs_seconds % 60)
+            text = f"{m}:{s:02d}"
+        elif mode == "minute":
+            text = f"{max(1, ceil(abs_seconds / 60))}分"
         elif mode == "hour":
-            text = f"{max(0.1, abs_seconds / 3600):.1f}h"
+            text = f"{max(0.1, abs_seconds / 3600):.1f}小时"
         else:
-            text = f"{max(0.1, abs_seconds / 86400):.1f}d"
+            text = f"{max(0.1, abs_seconds / 86400):.1f}天"
         return text if seconds >= 0 else f"-{text}"
 
     def _apply_responsive_layout(self) -> None:
         compact = self.width() < 620
-        self.ddl_input.setPlaceholderText("dd-hh" if compact else "yy-mm-dd-hh / dd-hh")
+        self.ddl_input.setPlaceholderText("例：3-20-14" if compact else "例：3-20-14 或 26-03-20-14")
         self.mode_btn.setFixedWidth(70 if compact else 76)
         self.switch_mode_btn.setFixedWidth(92 if compact else 106)
         self.settings_btn.setFixedWidth(84 if compact else 96)
@@ -1119,8 +1042,9 @@ class FloatingWidget(QWidget):
         is_settings = self._content_mode == "settings"
         self.content_stack.setCurrentIndex(0 if is_deadline else 1 if is_review else 2)
         self.mode_btn.setVisible(is_deadline)
+        self.mode_label.setVisible(is_deadline)
         self.footer_widget.setVisible(is_deadline and self._display_state == "panel")
-        self.switch_mode_btn.setText("Review" if is_deadline else "DDL")
+        self.switch_mode_btn.setText("复盘" if is_deadline else "截止")
         self.switch_mode_btn.setObjectName("ModeSwitchDeadline" if is_deadline else "ModeSwitchReview")
         self.switch_mode_btn.style().unpolish(self.switch_mode_btn)
         self.switch_mode_btn.style().polish(self.switch_mode_btn)
@@ -1213,6 +1137,7 @@ class FloatingWidget(QWidget):
 
     def _set_interaction_enabled(self, enabled: bool) -> None:
         for widget in (
+            self.content_stack,
             self.mode_btn,
             self.switch_mode_btn,
             self.settings_btn,
@@ -1237,10 +1162,89 @@ class FloatingWidget(QWidget):
             self.review_ideas_text,
             self.settings_workspace_change_btn,
             self.settings_license_code_input,
+            self.settings_paste_license_btn,
             self.settings_license_activate_btn,
             self.settings_license_refresh_btn,
         ):
             widget.setEnabled(enabled)
+
+    def _build_deadline_empty_state(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("ReviewEditor")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 18, 14, 18)
+        lay.setSpacing(8)
+
+        title = QLabel("🎯 添加你的第一个截止日期" if self._onboarding_active else "暂无截止日期，当下无忧 🌱")
+        title.setObjectName("SectionTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(title)
+
+        body = QLabel(
+            "示例：论文提交 / 3-20-14\n点击下方按钮可自动填入示例，你也可以直接手动输入。"
+            if self._onboarding_active
+            else "先添加一个截止事项，AI 会自动帮你归类并整理到工作区目录。"
+        )
+        body.setObjectName("InsightLabel")
+        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        body.setWordWrap(True)
+        lay.addWidget(body)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        fill_btn = QPushButton("填入示例" if self._onboarding_active else "添加第一个")
+        fill_btn.setObjectName("AccentWarn")
+        fill_btn.clicked.connect(self.fill_sample_requested.emit)
+        actions.addWidget(fill_btn)
+        actions.addStretch(1)
+        lay.addLayout(actions)
+
+        self._register_activity_widget(card)
+        self._register_drag_widget(card)
+        self._register_drag_widget(title)
+        self._register_drag_widget(body)
+        self._register_activity_widget(fill_btn)
+        return card
+
+    def _build_review_empty_state(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("ReviewEditor")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 18, 14, 18)
+        lay.setSpacing(8)
+
+        title = QLabel("写下今天的第一条复盘" if self._onboarding_active else "今天还没有复盘记录")
+        title.setObjectName("SectionTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(title)
+
+        body = QLabel(
+            "记录今日完成、明日计划和想法，几分钟就够。\n系统会自动带出今天完成事项的建议。"
+            if self._onboarding_active
+            else "点击下方按钮开始记录今日复盘，慢慢形成自己的节奏。"
+        )
+        body.setObjectName("InsightLabel")
+        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        body.setWordWrap(True)
+        lay.addWidget(body)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        create_btn = QPushButton("开始今日复盘" if self._onboarding_active else "新建今日复盘")
+        create_btn.setObjectName("AccentWarn")
+        create_btn.clicked.connect(self.new_review_requested.emit)
+        actions.addWidget(create_btn)
+        actions.addStretch(1)
+        lay.addLayout(actions)
+
+        self._register_activity_widget(card)
+        self._register_drag_widget(card)
+        self._register_drag_widget(title)
+        self._register_drag_widget(body)
+        self._register_activity_widget(create_btn)
+        return card
 
     def _group_color(self, group_name: str, group_id: int | None) -> str:
         key = f"{group_id}-{group_name}".encode("utf-8", errors="ignore")
@@ -1250,20 +1254,37 @@ class FloatingWidget(QWidget):
     @staticmethod
     def _urgency_style(event: Event, now: datetime) -> tuple[str, float]:
         hours_left = (event.due_at - now).total_seconds() / 3600
-        if hours_left <= 12:
-            base = 1.0
-            color = "#ef4444"
-        elif hours_left <= 48:
-            base = 0.82
-            color = "#f97316"
-        elif hours_left <= 168:
-            base = 0.60
-            color = "#f59e0b"
+        if hours_left < 0:
+            base, color = 1.0, "#7f1d1d"   # expired: dark crimson
+        elif hours_left < 24:
+            base, color = 1.0, "#ef4444"   # < 1 day: red
+        elif hours_left < 72:
+            base, color = 0.82, "#f97316"  # 1–3 days: orange
+        elif hours_left < 168:
+            base, color = 0.60, "#f59e0b"  # 3–7 days: yellow
         else:
-            base = 0.35
-            color = "#22c55e"
+            base, color = 0.35, "#22c55e"  # > 7 days: green
         strength = min(1.0, base + (max(1, min(5, event.priority)) - 3) * 0.12)
         return color, max(0.2, strength)
+
+    def populate_review_editor_with_suggestions(self, done_text: str, plan_text: str) -> None:
+        """Open a blank review editor pre-filled with AI-derived suggestion text."""
+        self.populate_review_editor(None, read_only=False)
+        if done_text:
+            self.review_done_text.setPlainText(done_text)
+        if plan_text:
+            self.review_plan_text.setPlainText(plan_text)
+        self._resize_review_editor_fields()
+        self._update_height()
+        QTimer.singleShot(0, self._update_height)
+
+    @staticmethod
+    def _markdown_to_html(text: str) -> str:
+        import html as _html
+        import re
+        escaped = _html.escape(text)
+        escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+        return escaped.replace("\n", "<br/>")
 
     @classmethod
     def _clear_layout(cls, layout: QVBoxLayout) -> None:

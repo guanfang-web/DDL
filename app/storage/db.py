@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -12,15 +12,75 @@ class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._backup_db()
         self._init_db()
 
+    def _backup_db(self) -> None:
+        """Create startup backups using SQLite's backup API for WAL-safe snapshots."""
+        if not self.db_path.exists():
+            return
+        bak = self.db_path.parent / (self.db_path.name + ".bak")
+        try:
+            self._backup_to_path(bak)
+        except Exception:
+            pass
+        today = datetime.now().strftime("%Y-%m-%d")
+        daily_bak = self.db_path.parent / f"{self.db_path.name}.{today}.bak"
+        if not daily_bak.exists():
+            try:
+                self._backup_to_path(daily_bak)
+            except Exception:
+                pass
+            try:
+                pattern = sorted(
+                    self.db_path.parent.glob(f"{self.db_path.name}.????-??-??.bak"),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+                for old in pattern[7:]:
+                    try:
+                        old.unlink()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    def backup_now(self) -> Path:
+        """Create a manual timestamped backup; returns the new path."""
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        bak = self.db_path.parent / f"{self.db_path.name}.{ts}.bak"
+        self._backup_to_path(bak)
+        return bak
+
+    def backup_dir(self) -> Path:
+        return self.db_path.parent
+
+    def _backup_to_path(self, backup_path: Path) -> None:
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        if backup_path.exists():
+            backup_path.unlink()
+        src = sqlite3.connect(self.db_path, timeout=5.0)
+        dst = sqlite3.connect(backup_path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        # timeout=5 prevents UI hangs when another thread holds a write lock briefly
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_db(self) -> None:
         with self._conn() as conn:
+            # WAL (Write-Ahead Logging) allows concurrent reads while a write is in
+            # progress, eliminating "database is locked" errors from the UI thread
+            # reading while a worker thread writes.  WAL mode is persisted in the DB
+            # file so it only needs to be set once.
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS event_groups (
@@ -83,6 +143,8 @@ class Database:
         cols = {str(row["name"]).lower() for row in conn.execute("PRAGMA table_info(events)").fetchall()}
         if "folder_path" not in cols:
             conn.execute("ALTER TABLE events ADD COLUMN folder_path TEXT")
+        if "deleted_at" not in cols:
+            conn.execute("ALTER TABLE events ADD COLUMN deleted_at TEXT")
         conn.execute(
             """
             INSERT INTO app_usage_stats(id, prompt_tokens_total, completion_tokens_total, updated_at)
@@ -100,7 +162,7 @@ class Database:
     def get_or_create_group(self, name: str, summary: str = "") -> int:
         clean_name = name.strip()
         if not clean_name:
-            raise ValueError("group name cannot be empty")
+            raise ValueError("分组名称不能为空")
         with self._conn() as conn:
             row = conn.execute("SELECT id FROM event_groups WHERE name = ?", (clean_name,)).fetchone()
             if row:
@@ -150,7 +212,7 @@ class Database:
                 """
                 SELECT
                     e.id, e.title, e.description, e.due_at, e.status, e.priority,
-                    e.group_id, COALESCE(g.name, 'General') AS group_name, e.folder_path
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
                 FROM events e
                 LEFT JOIN event_groups g ON g.id = e.group_id
                 WHERE e.id = ?
@@ -167,7 +229,7 @@ class Database:
                 """
                 SELECT
                     e.id, e.title, e.description, e.due_at, e.status, e.priority,
-                    e.group_id, COALESCE(g.name, 'General') AS group_name, e.folder_path
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
                 FROM events e
                 LEFT JOIN event_groups g ON g.id = e.group_id
                 WHERE e.folder_path = ?
@@ -185,10 +247,10 @@ class Database:
                 """
                 SELECT
                     e.id, e.title, e.description, e.due_at, e.status, e.priority,
-                    e.group_id, COALESCE(g.name, 'General') AS group_name, e.folder_path
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
                 FROM events e
                 LEFT JOIN event_groups g ON g.id = e.group_id
-                WHERE e.status != 'done'
+                WHERE e.status != 'done' AND e.deleted_at IS NULL
                 ORDER BY e.due_at ASC
                 LIMIT ?
                 """,
@@ -202,10 +264,10 @@ class Database:
                 """
                 SELECT
                     e.id, e.title, e.description, e.due_at, e.status, e.priority,
-                    e.group_id, COALESCE(g.name, 'General') AS group_name, e.folder_path
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
                 FROM events e
                 LEFT JOIN event_groups g ON g.id = e.group_id
-                WHERE e.status = 'done'
+                WHERE e.status = 'done' AND e.deleted_at IS NULL
                 ORDER BY e.updated_at DESC
                 LIMIT ?
                 """,
@@ -219,23 +281,43 @@ class Database:
                 """
                 SELECT
                     e.id, e.title, e.description, e.due_at, e.status, e.priority,
-                    e.group_id, COALESCE(g.name, 'General') AS group_name, e.folder_path
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
                 FROM events e
                 LEFT JOIN event_groups g ON g.id = e.group_id
-                WHERE e.status != 'done'
+                WHERE e.status != 'done' AND e.deleted_at IS NULL
                 ORDER BY e.due_at ASC
+                """
+            ).fetchall()
+        return [self._row_to_event(row) for row in rows]
+
+    def list_done_today(self) -> list[Event]:
+        """Return events marked done today (local date), for review suggestions."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    e.id, e.title, e.description, e.due_at, e.status, e.priority,
+                    e.group_id, COALESCE(g.name, '未分组') AS group_name, e.folder_path
+                FROM events e
+                LEFT JOIN event_groups g ON g.id = e.group_id
+                WHERE e.status = 'done'
+                    AND e.deleted_at IS NULL
+                    AND date(e.updated_at) = date('now', 'localtime')
+                ORDER BY e.updated_at DESC
                 """
             ).fetchall()
         return [self._row_to_event(row) for row in rows]
 
     def count_open_events(self) -> int:
         with self._conn() as conn:
-            row = conn.execute("SELECT COUNT(*) AS c FROM events WHERE status != 'done'").fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE status != 'done' AND deleted_at IS NULL"
+            ).fetchone()
         return int(row["c"]) if row else 0
 
     def count_events(self) -> int:
         with self._conn() as conn:
-            row = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()
+            row = conn.execute("SELECT COUNT(*) AS c FROM events WHERE deleted_at IS NULL").fetchone()
         return int(row["c"]) if row else 0
 
     def mark_done(self, event_id: int) -> None:
@@ -245,9 +327,32 @@ class Database:
                 (datetime.now().isoformat(timespec="seconds"), event_id),
             )
 
-    def delete_event(self, event_id: int) -> None:
+    def reopen_event(self, event_id: int) -> None:
         with self._conn() as conn:
-            conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+            conn.execute(
+                "UPDATE events SET status = 'open', updated_at = ? WHERE id = ?",
+                (datetime.now().isoformat(timespec="seconds"), event_id),
+            )
+
+    def delete_event(self, event_id: int) -> None:
+        """Soft-delete: set deleted_at instead of removing the row."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE events SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, event_id),
+            )
+
+    def purge_soft_deleted(self, days_old: int = 30) -> int:
+        """Permanently delete rows that have been soft-deleted for more than *days_old* days.
+        Returns the number of rows removed."""
+        cutoff = (datetime.now() - timedelta(days=days_old)).isoformat(timespec="seconds")
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM events WHERE deleted_at IS NOT NULL AND deleted_at <= ?",
+                (cutoff,),
+            )
+        return cur.rowcount
 
     def update_folder_path(self, event_id: int, folder_path: str) -> None:
         with self._conn() as conn:

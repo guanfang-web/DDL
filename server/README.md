@@ -25,7 +25,7 @@ next to the client app or configure `LICENSE_PUBLIC_KEY_PATH`.
 ## Run
 
 ```powershell
-$env:LICENSE_ADMIN_TOKEN="change-me"
+$env:LICENSE_ADMIN_TOKEN="replace-with-a-long-random-secret"
 uvicorn server.app:app --host 0.0.0.0 --port 8787
 ```
 
@@ -47,7 +47,7 @@ Use the admin token to:
 ## Create License
 
 ```powershell
-$headers = @{ "x-admin-token" = "change-me" }
+$headers = @{ "x-admin-token" = "replace-with-a-long-random-secret" }
 $body = @{
   product_code = "DDL-GUARDIAN-PRO"
   edition = "Pro"
